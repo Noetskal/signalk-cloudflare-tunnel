@@ -2,90 +2,307 @@
 
 const CONTAINER_NAME = 'cloudflare-tunnel';
 const IMAGE = 'cloudflare/cloudflared';
+const INTERNET_STATE_PATH = 'network.internet.state';
+const VALID_INTERNET_STATES = ['online', 'metered', 'offline'];
 
 module.exports = function cloudflareTunnelPlugin(app) {
   let stopping = false;
+  let config = {};
+  let currentState = null;
+  let manager = null;
+  let unsubscribes = [];
+  let operationQueue = Promise.resolve();
+  let tunnelStarted = false;
 
   async function waitForManager(timeoutMs = 30000) {
     const started = Date.now();
+
     while (!stopping && Date.now() - started < timeoutMs) {
-      const manager = globalThis.__signalk_containerManager;
-      if (manager) return manager;
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      const containerManager = globalThis.__signalk_containerManager;
+
+      if (containerManager) return containerManager;
+
+      await new Promise(resolve => setTimeout(resolve, 250));
     }
-    throw new Error('signalk-container wurde nicht gefunden. Bitte installieren und aktivieren.');
+
+    if (stopping) return null;
+
+    throw new Error(
+      'signalk-container wurde nicht gefunden. Bitte installieren und aktivieren.'
+    );
   }
 
-  async function run(config) {
-    const token = typeof config.token === 'string' ? config.token.trim() : '';
-    if (!token) {
-      app.setPluginError('Bitte zuerst den Cloudflare Tunnel-Token eintragen.');
+  function selectedStates() {
+    return Array.isArray(config.internetStates)
+      ? config.internetStates.filter(state =>
+          VALID_INTERNET_STATES.includes(state)
+        )
+      : ['online'];
+  }
+
+  function enqueueOperation(operation) {
+    operationQueue = operationQueue
+      .then(operation)
+      .catch(error => {
+        if (!stopping) {
+          const message = error.message || String(error);
+          app.setPluginError(`Cloudflare Tunnel: ${message}`);
+          app.error(`signalk-cloudflare-tunnel: ${message}`);
+        }
+      });
+
+    return operationQueue;
+  }
+
+  async function getManager() {
+    if (!manager) {
+      manager = await waitForManager();
+
+      if (!manager || stopping) return null;
+
+      if (typeof manager.whenReady === 'function') {
+        await manager.whenReady();
+      }
+
+      if (stopping) return null;
+
+      if (
+        typeof manager.getRuntime !== 'function' ||
+        !manager.getRuntime()
+      ) {
+        throw new Error('Kein Docker-/Podman-Container-Runtime verfügbar.');
+      }
+
+      if (typeof manager.ensureRunning !== 'function') {
+        throw new Error(
+          'ensureRunning() wird von der installierten signalk-container-Version nicht unterstützt.'
+        );
+      }
+    }
+
+    return manager;
+  }
+
+  async function reconcileTunnel() {
+    if (stopping) return;
+
+    const shouldRun = selectedStates().includes(currentState);
+
+    // Tunnel starten
+    if (shouldRun) {
+      if (tunnelStarted) return;
+
+      app.setPluginStatus(
+        `Internetstatus „${currentState}“ erlaubt – starte Cloudflare Tunnel …`
+      );
+
+      const containerManager = await getManager();
+
+      if (!containerManager || stopping) return;
+
+      await containerManager.ensureRunning(CONTAINER_NAME, {
+        image: IMAGE,
+        tag: 'latest',
+        command: ['tunnel', '--no-autoupdate', 'run'],
+        env: {
+          TUNNEL_TOKEN: config.token.trim()
+        },
+        restart: 'unless-stopped',
+        autoUpdateOnFloatingTag: true
+      });
+
+      tunnelStarted = true;
+
+      if (!stopping) {
+        app.setPluginStatus(
+          `Cloudflare Tunnel aktiv (Internetstatus: ${currentState}).`
+        );
+      }
+
       return;
     }
 
-    app.setPluginStatus('Warte auf signalk-container …');
-    const manager = await waitForManager();
-    if (stopping) return;
+    // Tunnel stoppen
+    if (tunnelStarted || manager) {
+      const containerManager = manager || await getManager();
 
-    if (typeof manager.whenReady === 'function') await manager.whenReady();
-    if (stopping) return;
+      if (
+        containerManager &&
+        typeof containerManager.stop === 'function'
+      ) {
+        app.setPluginStatus(
+          `Internetstatus „${currentState || 'unbekannt'}“ nicht erlaubt – stoppe Cloudflare Tunnel …`
+        );
 
-    if (typeof manager.getRuntime !== 'function' || !manager.getRuntime()) {
-      throw new Error('Kein Docker-/Podman-Container-Runtime verfügbar.');
+        await containerManager.stop(CONTAINER_NAME);
+      }
+
+      tunnelStarted = false;
     }
-    if (typeof manager.ensureRunning !== 'function') {
-      throw new Error('ensureRunning() wird von der installierten signalk-container-Version nicht unterstützt.');
+
+    if (!stopping) {
+      app.setPluginStatus(
+        `Cloudflare Tunnel deaktiviert (Internetstatus: ${currentState || 'unbekannt'}).`
+      );
     }
+  }
 
-    app.setPluginStatus('Starte Cloudflare Tunnel …');
-    await manager.ensureRunning(CONTAINER_NAME, {
-      image: IMAGE,
-      tag: 'latest',
-      command: ['tunnel', '--no-autoupdate', 'run'],
-      env: { TUNNEL_TOKEN: token },
-      restart: 'unless-stopped',
-      autoUpdateOnFloatingTag: true
-    });
+  function updateInternetState(state) {
+    currentState = typeof state === 'string' ? state : null;
+    enqueueOperation(reconcileTunnel);
+  }
 
-    if (!stopping) app.setPluginStatus('Cloudflare Tunnel-Container gestartet.');
+  function handleDelta(delta) {
+    if (!delta || !Array.isArray(delta.updates)) return;
+
+    for (const update of delta.updates) {
+      if (!Array.isArray(update.values)) continue;
+
+      for (const value of update.values) {
+        if (value.path === INTERNET_STATE_PATH) {
+          updateInternetState(value.value);
+        }
+      }
+    }
   }
 
   return {
     id: 'signalk-cloudflare-tunnel',
     name: 'Cloudflare Tunnel',
-    description: 'Verwaltet cloudflared als Managed Container über signalk-container.',
+
+    description:
+      'Verwaltet cloudflared als Managed Container über signalk-container und steuert ihn anhand des Internetstatus.',
+
     schema: {
       type: 'object',
       required: ['token'],
+
       properties: {
         token: {
           type: 'string',
           title: 'Tunnel Token',
-          description: 'Token aus Cloudflare Zero Trust → Networks → Tunnels → dein Tunnel.'
+          description:
+            'Token aus Cloudflare Zero Trust → Networks → Tunnels → dein Tunnel.'
+        },
+
+        internetStates: {
+          type: 'array',
+          title: 'Tunnel aktivieren bei Internetstatus',
+          description:
+            'Der Tunnel läuft nur, wenn network.internet.state einen der ausgewählten Werte hat.',
+
+          uniqueItems: true,
+
+          items: {
+            type: 'string',
+            enum: VALID_INTERNET_STATES
+          },
+
+          default: ['online']
         }
       }
     },
+
     uiSchema: {
-      token: { 'ui:widget': 'password' }
+      token: {
+        'ui:widget': 'password'
+      },
+
+      internetStates: {
+        'ui:widget': 'checkboxes'
+      }
     },
-    start(config) {
+
+    start(options) {
       stopping = false;
-      run(config || {}).catch((error) => {
-        if (!stopping) {
-          const message = error && error.message ? error.message : String(error);
-          app.setPluginError(`Cloudflare Tunnel: ${message}`);
-          app.error(`signalk-cloudflare-tunnel: ${message}`);
-        }
-      });
+      config = options || {};
+      tunnelStarted = false;
+      manager = null;
+      currentState = null;
+      unsubscribes = [];
+
+      const token =
+        typeof config.token === 'string'
+          ? config.token.trim()
+          : '';
+
+      if (!token) {
+        app.setPluginError(
+          'Bitte zuerst den Cloudflare Tunnel-Token eintragen.'
+        );
+        return;
+      }
+
+      if (
+        !app.subscriptionmanager ||
+        typeof app.subscriptionmanager.subscribe !== 'function'
+      ) {
+        app.setPluginError(
+          'Signal-K Subscription Manager ist nicht verfügbar.'
+        );
+        return;
+      }
+
+      app.setPluginStatus('Lese Internetstatus …');
+
+      app.subscriptionmanager.subscribe(
+        {
+          context: 'vessels.self',
+          subscribe: [
+            {
+              path: INTERNET_STATE_PATH,
+              period: 1000
+            }
+          ]
+        },
+        unsubscribes,
+        error => {
+          if (!stopping) {
+            app.setPluginError(
+              `Internetstatus-Abonnement fehlgeschlagen: ${error}`
+            );
+          }
+        },
+        handleDelta
+      );
+
+      // Initialwert aus dem Signal-K-Datenmodell übernehmen.
+      // Ohne Status bleibt der Tunnel deaktiviert.
+      updateInternetState(
+        typeof app.getSelfPath === 'function'
+          ? app.getSelfPath(INTERNET_STATE_PATH)
+          : null
+      );
     },
+
     stop() {
       stopping = true;
-      const manager = globalThis.__signalk_containerManager;
-      if (manager && typeof manager.stop === 'function') {
-        manager.stop(CONTAINER_NAME).catch((error) => {
-          app.debug(`Cloudflare Tunnel konnte nicht gestoppt werden: ${error.message || error}`);
-        });
-      }
+
+      unsubscribes.forEach(unsubscribe => {
+        try {
+          unsubscribe();
+        } catch (error) {
+          app.debug(
+            `Subscription konnte nicht beendet werden: ${error.message || error}`
+          );
+        }
+      });
+
+      unsubscribes = [];
+
+      enqueueOperation(async () => {
+        const containerManager =
+          manager || globalThis.__signalk_containerManager;
+
+        if (
+          containerManager &&
+          typeof containerManager.stop === 'function'
+        ) {
+          await containerManager.stop(CONTAINER_NAME);
+        }
+
+        tunnelStarted = false;
+      });
     }
   };
 };
