@@ -1,0 +1,14 @@
+{
+  "name": "signalk-cloudflare-tunnel",
+  "version": "0.2.0",
+  "description": "Manage an official Cloudflare Tunnel container through signalk-container",
+  "main": "index.js",
+  "keywords": ["signalk-node-server-plugin", "cloudflare", "tunnel", "docker", "podman"],
+  "license": "MIT",
+  "engines": { "node": ">=18" },
+  "signalk": {
+    "displayName": "Cloudflare Tunnel",
+    "requires": ["signalk-container"]
+  },
+  "peerDependencies": { "signalk-container": ">=1.6.0" }
+}
