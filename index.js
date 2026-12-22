@@ -35,8 +35,8 @@ module.exports = function cloudflareTunnelPlugin(app) {
   function selectedStates() {
     return Array.isArray(config.internetStates)
       ? config.internetStates.filter(state =>
-          VALID_INTERNET_STATES.includes(state)
-        )
+        VALID_INTERNET_STATES.includes(state) || state === '*'
+      )
       : ['online'];
   }
 
@@ -86,7 +86,11 @@ module.exports = function cloudflareTunnelPlugin(app) {
   async function reconcileTunnel() {
     if (stopping) return;
 
-    const shouldRun = selectedStates().includes(currentState);
+    const states = selectedStates();
+
+    const shouldRun =
+      states.includes(currentState) ||
+      (states.includes('*') && !VALID_INTERNET_STATES.includes(currentState));
 
     // Tunnel starten
     if (shouldRun) {
@@ -195,7 +199,18 @@ module.exports = function cloudflareTunnelPlugin(app) {
 
           items: {
             type: 'string',
-            enum: VALID_INTERNET_STATES
+            enum: [
+              'online',
+              'metered',
+              'offline',
+              '*'
+            ],
+            enumNames: [
+              'Online',
+              'Metered',
+              'Offline',
+              'Alle anderen Statuswerte'
+            ]
           },
 
           default: ['online']
