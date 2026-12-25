@@ -1,7 +1,7 @@
 {
   "name": "signalk-cloudflare-tunnel",
   "version": "0.2.0",
-  "description": "Manage an official Cloudflare Tunnel container through signalk-container",
+  "description": "Run a Cloudflare Tunnel in a container managed by signalk-container, depending on the internet status",
   "main": "index.js",
   "scripts": { "test": "node --test" },
   "keywords": ["signalk-node-server-plugin", "cloudflare", "tunnel", "docker", "podman"],
@@ -9,7 +9,8 @@
   "engines": { "node": ">=18" },
   "signalk": {
     "displayName": "Cloudflare Tunnel",
-    "requires": ["signalk-container"]
+    "requires": ["signalk-container"],
+    "recommends": ["@meri-imperiumi/signalk-internet"]
   },
   "peerDependencies": { "signalk-container": ">=1.6.0" }
 }
