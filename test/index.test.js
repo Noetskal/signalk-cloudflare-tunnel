@@ -59,7 +59,7 @@ function setup({ initialState, running = false } = {}) {
     }
   };
 
-  // Wie im Server: Der Pfad selbst liefert ein Objekt, erst ".value" den Wert.
+  // As in the server: the path itself returns an object, only ".value" the value.
   const model = initialState === undefined
     ? {}
     : {
@@ -93,28 +93,28 @@ function setup({ initialState, running = false } = {}) {
   return env;
 }
 
-test('startet sofort, wenn der Status beim Start schon online ist', async () => {
+test('starts right away if the status is already online', async () => {
   const env = setup({ initialState: 'online' });
   await env.start(['online']);
   assert.deepStrictEqual(env.calls, ['start']);
 });
 
-test('"*" startet den Tunnel nicht bei bereits anliegendem metered', async () => {
+test('"*" does not start the tunnel if the status is already metered', async () => {
   const env = setup({ initialState: 'metered' });
   await env.start(['online', '*']);
   assert.ok(!env.calls.includes('start'));
 });
 
-test('stoppt einen aus einem früheren Lauf übrigen Container genau einmal', async () => {
+test('stops a container left over from an earlier session exactly once', async () => {
   const env = setup({ initialState: 'metered', running: true });
   await env.start(['online']);
   await env.publish('metered');
   assert.strictEqual(env.running, false);
   assert.deepStrictEqual(env.calls, ['stop']);
-  assert.match(env.status, /deaktiviert/);
+  assert.match(env.status, /stopped/);
 });
 
-test('versucht einen fehlgeschlagenen Start erneut, mit wachsendem Abstand', async t => {
+test('retries a failed start with increasing delay', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const env = setup({ initialState: 'online' });
   env.failures = 2;
@@ -132,14 +132,14 @@ test('versucht einen fehlgeschlagenen Start erneut, mit wachsendem Abstand', asy
   t.mock.timers.tick(1);
   await flush();
   assert.strictEqual(env.running, true);
-  assert.match(env.status, /aktiv/);
+  assert.match(env.status, /running/);
 
   t.mock.timers.tick(600_000);
   await flush();
   assert.strictEqual(env.calls.length, 3);
 });
 
-test('versucht ein fehlgeschlagenes Stoppen erneut', async t => {
+test('retries a failed stop', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const env = setup({ initialState: 'offline', running: true });
   env.failures = 1;
@@ -150,7 +150,7 @@ test('versucht ein fehlgeschlagenes Stoppen erneut', async t => {
   assert.strictEqual(env.running, false);
 });
 
-test('kein neuer Versuch, nachdem das Plugin gestoppt wurde', async t => {
+test('does not retry after the plugin was stopped', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const env = setup({ initialState: 'online' });
   env.failures = 1;
@@ -162,7 +162,7 @@ test('kein neuer Versuch, nachdem das Plugin gestoppt wurde', async t => {
   assert.deepStrictEqual(env.calls, ['start', 'stop']);
 });
 
-test('stoppt auch nach einem fehlgeschlagenen Start, wenn der Status wechselt', async () => {
+test('stops after a failed start when the status changes', async () => {
   const env = setup({ initialState: 'offline' });
   await env.start(['online']);
   env.failures = 1;
@@ -182,7 +182,7 @@ async function startWithUpdate(t, env, internetStates) {
   await flush();
 }
 
-test('meldet den Container zur Update-Prüfung an und wieder ab', async () => {
+test('registers and unregisters the container for update checks', async () => {
   const env = setup({ initialState: 'online' });
   await env.start(['online']);
   assert.strictEqual(env.registration.containerName, 'cloudflare-tunnel');
@@ -191,7 +191,7 @@ test('meldet den Container zur Update-Prüfung an und wieder ab', async () => {
   assert.strictEqual(env.registration, null);
 });
 
-test('wendet ein gemeldetes Update genau einmal an', async t => {
+test('applies a reported update exactly once', async t => {
   const env = setup({ initialState: 'online' });
   await startWithUpdate(t, env, ['online']);
   assert.deepStrictEqual(env.calls, ['start', 'start', 'check']);
@@ -200,7 +200,7 @@ test('wendet ein gemeldetes Update genau einmal an', async t => {
   assert.strictEqual(env.calls.length, 3);
 });
 
-test('aktualisiert nicht bei metered, sondern erst wieder bei online', async t => {
+test('does not update while metered, but once online again', async t => {
   const env = setup({ initialState: 'metered' });
   await startWithUpdate(t, env, ['online', 'metered']);
   assert.deepStrictEqual(env.calls, ['start']);
@@ -210,13 +210,13 @@ test('aktualisiert nicht bei metered, sondern erst wieder bei online', async t =
   assert.deepStrictEqual(env.calls, ['start', 'start', 'check']);
 });
 
-test('ein Update startet keinen gestoppten Tunnel', async t => {
+test('an update does not start a stopped tunnel', async t => {
   const env = setup({ initialState: 'offline' });
   await startWithUpdate(t, env, ['online']);
   assert.deepStrictEqual(env.calls, ['stop']);
 });
 
-test('startet den Tunnel nach einem fehlgeschlagenen Update erneut', async t => {
+test('restarts the tunnel after a failed update', async t => {
   const env = setup({ initialState: 'online' });
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   await env.start(['online']);
@@ -228,10 +228,10 @@ test('startet den Tunnel nach einem fehlgeschlagenen Update erneut', async t => 
   t.mock.timers.tick(30_000);
   await flush();
   assert.deepStrictEqual(env.calls, ['start', 'start', 'start']);
-  assert.match(env.status, /aktiv/);
+  assert.match(env.status, /running/);
 });
 
-test('meldet sich nach einem Neustart von signalk-container neu an', async t => {
+test('registers again after signalk-container restarts', async t => {
   const env = setup({ initialState: 'online' });
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   await env.start(['online']);
@@ -242,10 +242,40 @@ test('meldet sich nach einem Neustart von signalk-container neu an', async t => 
   assert.ok(env.registration);
 });
 
-test('läuft auch mit einem signalk-container ohne Update-Prüfung', async t => {
+test('works with a signalk-container without update checks', async t => {
   const env = setup({ initialState: 'online' });
   delete globalThis.__signalk_containerManager.updates;
   await startWithUpdate(t, env, ['online']);
   assert.deepStrictEqual(env.calls, ['start']);
   assert.strictEqual(env.error, null);
+});
+
+test('treats captive as its own status, not as unknown', async () => {
+  const env = setup({ initialState: 'captive' });
+  await env.start(['online', '*']);
+  assert.ok(!env.calls.includes('start'));
+  plugin.stop();
+  await flush();
+
+  const allowed = setup({ initialState: 'captive' });
+  await allowed.start(['captive']);
+  assert.deepStrictEqual(allowed.calls, ['start']);
+});
+
+test('"*" starts the tunnel without a status', async () => {
+  const env = setup();
+  await env.start(['*']);
+  assert.deepStrictEqual(env.calls, ['start']);
+});
+
+test('points to signalk-internet when there is no status', async () => {
+  const env = setup();
+  await env.start(['online']);
+  assert.match(env.status, /signalk-internet/);
+});
+
+test('every selectable status has a label', () => {
+  setup();
+  const { items } = plugin.schema.properties.internetStates;
+  assert.strictEqual(items.enum.length, items.enumNames.length);
 });
