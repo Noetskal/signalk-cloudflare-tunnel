@@ -1,11 +1,18 @@
 'use strict';
 
+const PLUGIN_ID = 'signalk-cloudflare-tunnel';
 const CONTAINER_NAME = 'cloudflare-tunnel';
 const IMAGE = 'cloudflare/cloudflared';
+const IMAGE_TAG = 'latest';
+const RELEASES_REPO = 'cloudflare/cloudflared';
 const INTERNET_STATE_PATH = 'network.internet.state';
 const VALID_INTERNET_STATES = ['online', 'metered', 'offline'];
 const RETRY_MIN_MS = 30 * 1000;
 const RETRY_MAX_MS = 5 * 60 * 1000;
+// Liest nur das letzte Prüfergebnis von signalk-container, ohne Netzzugriff.
+const UPDATE_POLL_MS = 10 * 60 * 1000;
+// Bei diesen Statuswerten wird kein neues Image geladen.
+const NO_UPDATE_STATES = ['metered', 'offline', 'captive'];
 
 module.exports = function cloudflareTunnelPlugin(app) {
   let stopping = false;
@@ -18,6 +25,8 @@ module.exports = function cloudflareTunnelPlugin(app) {
   let tunnelRunning = null;
   let retryTimer = null;
   let retryDelayMs = RETRY_MIN_MS;
+  let updateTimer = null;
+  let updatesManager = null;
 
   async function waitForManager(timeoutMs = 30000) {
     const started = Date.now();
@@ -114,6 +123,100 @@ module.exports = function cloudflareTunnelPlugin(app) {
     return manager;
   }
 
+  function ensureTunnelContainer(containerManager) {
+    return containerManager.ensureRunning(CONTAINER_NAME, {
+      image: IMAGE,
+      tag: IMAGE_TAG,
+      command: ['tunnel', '--no-autoupdate', 'run'],
+      env: {
+        TUNNEL_TOKEN: config.token.trim()
+      },
+      restart: 'unless-stopped',
+      autoUpdateOnFloatingTag: true
+    });
+  }
+
+  // Meldet den Container bei der Update-Prüfung von signalk-container an.
+  // Updates sind optional: Ein Fehler hier darf den Tunnel nicht stören.
+  function registerUpdates(containerManager) {
+    const updates = containerManager.updates;
+
+    if (!updates || typeof updates.register !== 'function') return;
+
+    try {
+      updates.register({
+        pluginId: PLUGIN_ID,
+        containerName: CONTAINER_NAME,
+        image: IMAGE,
+        currentTag: () => IMAGE_TAG,
+        versionSource: updates.sources.githubReleases(RELEASES_REPO)
+      });
+      updatesManager = containerManager;
+    } catch (error) {
+      app.error(
+        `signalk-cloudflare-tunnel: Update-Prüfung nicht verfügbar: ${error.message || error}`
+      );
+    }
+  }
+
+  function unregisterUpdates() {
+    clearInterval(updateTimer);
+    updateTimer = null;
+
+    try {
+      updatesManager?.updates.unregister(PLUGIN_ID);
+    } catch (error) {
+      app.debug(`Update-Abmeldung fehlgeschlagen: ${error.message || error}`);
+    }
+
+    updatesManager = null;
+  }
+
+  // signalk-container erkennt neue Images nur, das Anwenden ist Sache des Plugins.
+  async function applyPendingUpdate() {
+    if (
+      stopping ||
+      tunnelRunning !== true ||
+      NO_UPDATE_STATES.includes(currentState)
+    ) return;
+
+    const containerManager = globalThis.__signalk_containerManager;
+
+    if (!containerManager) return;
+
+    // Nach einem Neustart von signalk-container ist die Anmeldung verloren.
+    if (containerManager !== updatesManager) {
+      manager = containerManager;
+      registerUpdates(containerManager);
+      return;
+    }
+
+    const result = containerManager.updates.getLastResult(PLUGIN_ID);
+
+    // Nur ein frisches Ergebnis zählt, "offline" und "error" sind es nicht.
+    if (!result?.updateAvailable || result.reason !== 'digest-drift') return;
+
+    app.setPluginStatus('Neue cloudflared-Version – aktualisiere Container …');
+
+    // Schlägt der Aufruf fehl, ist der Containerzustand offen.
+    tunnelRunning = null;
+    await ensureTunnelContainer(containerManager);
+    setTunnelRunning(true);
+
+    // Sonst bliebe das alte Ergebnis bis zur nächsten planmäßigen Prüfung stehen.
+    try {
+      await containerManager.updates.checkOne(PLUGIN_ID);
+    } catch (error) {
+      app.debug(`Update-Prüfung fehlgeschlagen: ${error.message || error}`);
+    }
+
+    if (!stopping) {
+      app.setPluginStatus(
+        `Cloudflare Tunnel aktiv (Internetstatus: ${currentState}).`
+      );
+    }
+  }
+
   async function reconcileTunnel() {
     if (stopping) return;
 
@@ -137,18 +240,10 @@ module.exports = function cloudflareTunnelPlugin(app) {
 
       // Schlägt der Aufruf fehl, ist der Containerzustand offen.
       tunnelRunning = null;
-      await containerManager.ensureRunning(CONTAINER_NAME, {
-        image: IMAGE,
-        tag: 'latest',
-        command: ['tunnel', '--no-autoupdate', 'run'],
-        env: {
-          TUNNEL_TOKEN: config.token.trim()
-        },
-        restart: 'unless-stopped',
-        autoUpdateOnFloatingTag: true
-      });
+      await ensureTunnelContainer(containerManager);
 
       setTunnelRunning(true);
+      if (!stopping) registerUpdates(containerManager);
 
       if (!stopping) {
         app.setPluginStatus(
@@ -205,7 +300,7 @@ module.exports = function cloudflareTunnelPlugin(app) {
   }
 
   return {
-    id: 'signalk-cloudflare-tunnel',
+    id: PLUGIN_ID,
     name: 'Cloudflare Tunnel',
 
     description:
@@ -316,6 +411,11 @@ module.exports = function cloudflareTunnelPlugin(app) {
         handleDelta
       );
 
+      updateTimer = setInterval(
+        () => enqueueOperation(applyPendingUpdate),
+        UPDATE_POLL_MS
+      );
+
       // Initialwert aus dem Signal-K-Datenmodell übernehmen.
       // Ohne Status bleibt der Tunnel deaktiviert.
       updateInternetState(
@@ -328,6 +428,7 @@ module.exports = function cloudflareTunnelPlugin(app) {
     stop() {
       stopping = true;
       clearRetry();
+      unregisterUpdates();
 
       unsubscribes.forEach(unsubscribe => {
         try {
