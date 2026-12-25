@@ -3,6 +3,7 @@
   "version": "0.2.0",
   "description": "Manage an official Cloudflare Tunnel container through signalk-container",
   "main": "index.js",
+  "scripts": { "test": "node --test" },
   "keywords": ["signalk-node-server-plugin", "cloudflare", "tunnel", "docker", "podman"],
   "license": "MIT",
   "engines": { "node": ">=18" },
