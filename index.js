@@ -4,6 +4,8 @@ const CONTAINER_NAME = 'cloudflare-tunnel';
 const IMAGE = 'cloudflare/cloudflared';
 const INTERNET_STATE_PATH = 'network.internet.state';
 const VALID_INTERNET_STATES = ['online', 'metered', 'offline'];
+const RETRY_MIN_MS = 30 * 1000;
+const RETRY_MAX_MS = 5 * 60 * 1000;
 
 module.exports = function cloudflareTunnelPlugin(app) {
   let stopping = false;
@@ -12,7 +14,10 @@ module.exports = function cloudflareTunnelPlugin(app) {
   let manager = null;
   let unsubscribes = [];
   let operationQueue = Promise.resolve();
-  let tunnelStarted = false;
+  // null = unbekannt: Der Container kann aus einem früheren Lauf noch aktiv sein.
+  let tunnelRunning = null;
+  let retryTimer = null;
+  let retryDelayMs = RETRY_MIN_MS;
 
   async function waitForManager(timeoutMs = 30000) {
     const started = Date.now();
@@ -48,10 +53,36 @@ module.exports = function cloudflareTunnelPlugin(app) {
           const message = error.message || String(error);
           app.setPluginError(`Cloudflare Tunnel: ${message}`);
           app.error(`signalk-cloudflare-tunnel: ${message}`);
+          scheduleRetry();
         }
       });
 
     return operationQueue;
+  }
+
+  function clearRetry() {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+
+  function scheduleRetry() {
+    clearRetry();
+
+    // signalk-container kann inzwischen neu gestartet worden sein.
+    manager = null;
+
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      enqueueOperation(reconcileTunnel);
+    }, retryDelayMs);
+
+    retryDelayMs = Math.min(retryDelayMs * 2, RETRY_MAX_MS);
+  }
+
+  function setTunnelRunning(running) {
+    tunnelRunning = running;
+    retryDelayMs = RETRY_MIN_MS;
+    clearRetry();
   }
 
   async function getManager() {
@@ -94,7 +125,7 @@ module.exports = function cloudflareTunnelPlugin(app) {
 
     // Tunnel starten
     if (shouldRun) {
-      if (tunnelStarted) return;
+      if (tunnelRunning === true) return;
 
       app.setPluginStatus(
         `Internetstatus „${currentState}“ erlaubt – starte Cloudflare Tunnel …`
@@ -104,6 +135,8 @@ module.exports = function cloudflareTunnelPlugin(app) {
 
       if (!containerManager || stopping) return;
 
+      // Schlägt der Aufruf fehl, ist der Containerzustand offen.
+      tunnelRunning = null;
       await containerManager.ensureRunning(CONTAINER_NAME, {
         image: IMAGE,
         tag: 'latest',
@@ -115,7 +148,7 @@ module.exports = function cloudflareTunnelPlugin(app) {
         autoUpdateOnFloatingTag: true
       });
 
-      tunnelStarted = true;
+      setTunnelRunning(true);
 
       if (!stopping) {
         app.setPluginStatus(
@@ -126,22 +159,23 @@ module.exports = function cloudflareTunnelPlugin(app) {
       return;
     }
 
-    // Tunnel stoppen
-    if (tunnelStarted || manager) {
-      const containerManager = manager || await getManager();
+    // Tunnel stoppen, auch wenn der Container noch aus einem früheren Lauf stammt
+    if (tunnelRunning !== false) {
+      const containerManager = await getManager();
 
-      if (
-        containerManager &&
-        typeof containerManager.stop === 'function'
-      ) {
+      if (!containerManager || stopping) return;
+
+      if (typeof containerManager.stop === 'function') {
         app.setPluginStatus(
           `Internetstatus „${currentState || 'unbekannt'}“ nicht erlaubt – stoppe Cloudflare Tunnel …`
         );
 
+        // Schlägt der Aufruf fehl, ist der Containerzustand offen.
+        tunnelRunning = null;
         await containerManager.stop(CONTAINER_NAME);
       }
 
-      tunnelStarted = false;
+      setTunnelRunning(false);
     }
 
     if (!stopping) {
@@ -231,7 +265,8 @@ module.exports = function cloudflareTunnelPlugin(app) {
     start(options) {
       stopping = false;
       config = options || {};
-      tunnelStarted = false;
+      tunnelRunning = null;
+      retryDelayMs = RETRY_MIN_MS;
       manager = null;
       currentState = null;
       unsubscribes = [];
@@ -285,13 +320,14 @@ module.exports = function cloudflareTunnelPlugin(app) {
       // Ohne Status bleibt der Tunnel deaktiviert.
       updateInternetState(
         typeof app.getSelfPath === 'function'
-          ? app.getSelfPath(INTERNET_STATE_PATH)
+          ? app.getSelfPath(`${INTERNET_STATE_PATH}.value`)
           : null
       );
     },
 
     stop() {
       stopping = true;
+      clearRetry();
 
       unsubscribes.forEach(unsubscribe => {
         try {
@@ -316,7 +352,7 @@ module.exports = function cloudflareTunnelPlugin(app) {
           await containerManager.stop(CONTAINER_NAME);
         }
 
-        tunnelStarted = false;
+        tunnelRunning = false;
       });
     }
   };
