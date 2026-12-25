@@ -17,7 +17,15 @@ afterEach(async () => {
 
 function setup({ initialState, running = false } = {}) {
   const calls = [];
-  const env = { calls, running, failures: 0, status: null, error: null };
+  const env = {
+    calls,
+    running,
+    failures: 0,
+    status: null,
+    error: null,
+    registration: null,
+    updateResult: null
+  };
   let onDelta;
 
   globalThis.__signalk_containerManager = {
@@ -38,6 +46,16 @@ function setup({ initialState, running = false } = {}) {
         throw new Error('stop failed');
       }
       env.running = false;
+    },
+    updates: {
+      sources: { githubReleases: repo => ({ repo }) },
+      register: registration => { env.registration = registration; },
+      unregister: () => { env.registration = null; },
+      getLastResult: () => env.updateResult,
+      checkOne: async () => {
+        calls.push('check');
+        env.updateResult = { updateAvailable: false, reason: 'up-to-date' };
+      }
     }
   };
 
@@ -151,4 +169,83 @@ test('stoppt auch nach einem fehlgeschlagenen Start, wenn der Status wechselt', 
   await env.publish('online');
   await env.publish('metered');
   assert.deepStrictEqual(env.calls, ['stop', 'start', 'stop']);
+});
+
+const DRIFT = { updateAvailable: true, reason: 'digest-drift' };
+const POLL_MS = 10 * 60 * 1000;
+
+async function startWithUpdate(t, env, internetStates) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  await env.start(internetStates);
+  env.updateResult = DRIFT;
+  t.mock.timers.tick(POLL_MS);
+  await flush();
+}
+
+test('meldet den Container zur Update-Prüfung an und wieder ab', async () => {
+  const env = setup({ initialState: 'online' });
+  await env.start(['online']);
+  assert.strictEqual(env.registration.containerName, 'cloudflare-tunnel');
+  assert.strictEqual(env.registration.currentTag(), 'latest');
+  plugin.stop();
+  assert.strictEqual(env.registration, null);
+});
+
+test('wendet ein gemeldetes Update genau einmal an', async t => {
+  const env = setup({ initialState: 'online' });
+  await startWithUpdate(t, env, ['online']);
+  assert.deepStrictEqual(env.calls, ['start', 'start', 'check']);
+  t.mock.timers.tick(POLL_MS);
+  await flush();
+  assert.strictEqual(env.calls.length, 3);
+});
+
+test('aktualisiert nicht bei metered, sondern erst wieder bei online', async t => {
+  const env = setup({ initialState: 'metered' });
+  await startWithUpdate(t, env, ['online', 'metered']);
+  assert.deepStrictEqual(env.calls, ['start']);
+  await env.publish('online');
+  t.mock.timers.tick(POLL_MS);
+  await flush();
+  assert.deepStrictEqual(env.calls, ['start', 'start', 'check']);
+});
+
+test('ein Update startet keinen gestoppten Tunnel', async t => {
+  const env = setup({ initialState: 'offline' });
+  await startWithUpdate(t, env, ['online']);
+  assert.deepStrictEqual(env.calls, ['stop']);
+});
+
+test('startet den Tunnel nach einem fehlgeschlagenen Update erneut', async t => {
+  const env = setup({ initialState: 'online' });
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  await env.start(['online']);
+  env.updateResult = DRIFT;
+  env.failures = 1;
+  t.mock.timers.tick(POLL_MS);
+  await flush();
+  assert.match(env.error, /pull failed/);
+  t.mock.timers.tick(30_000);
+  await flush();
+  assert.deepStrictEqual(env.calls, ['start', 'start', 'start']);
+  assert.match(env.status, /aktiv/);
+});
+
+test('meldet sich nach einem Neustart von signalk-container neu an', async t => {
+  const env = setup({ initialState: 'online' });
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  await env.start(['online']);
+  env.registration = null;
+  globalThis.__signalk_containerManager = { ...globalThis.__signalk_containerManager };
+  t.mock.timers.tick(POLL_MS);
+  await flush();
+  assert.ok(env.registration);
+});
+
+test('läuft auch mit einem signalk-container ohne Update-Prüfung', async t => {
+  const env = setup({ initialState: 'online' });
+  delete globalThis.__signalk_containerManager.updates;
+  await startWithUpdate(t, env, ['online']);
+  assert.deepStrictEqual(env.calls, ['start']);
+  assert.strictEqual(env.error, null);
 });

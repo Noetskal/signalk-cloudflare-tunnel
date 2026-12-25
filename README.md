@@ -46,7 +46,14 @@ Passe den Port an, falls dein Server einen anderen verwendet. Läuft Signal K se
 - Ist beim Start noch kein Status bekannt, bleibt der Tunnel aus oder wird gestoppt, außer „Alle anderen Statuswerte“ ist gewählt.
 - Schlägt das Starten oder Stoppen fehl, folgt nach 30 Sekunden ein neuer Versuch. Der Abstand wächst bis auf höchstens 5 Minuten.
 - Wird das Plugin deaktiviert, stoppt es den Container.
-- Das Plugin verwendet `cloudflare/cloudflared:latest`. Beim Start des Tunnels kann eine neue Version geladen werden.
+
+### Automatische Updates
+
+Das Plugin verwendet `cloudflare/cloudflared:latest` und meldet den Container bei der Update-Prüfung von signalk-container an. Meldet sie ein neues Image, erstellt das Plugin den Container innerhalb von etwa 10 Minuten damit neu. Der Tunnel ist dabei kurz unterbrochen.
+
+- Wie oft geprüft wird, legst du in signalk-container unter „Update check interval“ fest (Voreinstellung: 24 Stunden).
+- Schaltest du dort „Background update checks“ aus, wird nur beim Start des Tunnels oder nach einer manuellen Prüfung aktualisiert.
+- Bei `metered`, `offline` und `captive` aktualisiert das Plugin einen laufenden Tunnel nicht. signalk-container setzt seine automatische Prüfung bei diesen Statuswerten ab Version 1.38.0 aus.
 
 ## Sicherheit
 
